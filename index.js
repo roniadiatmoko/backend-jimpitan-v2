@@ -648,7 +648,18 @@ app.post("/api/rapel", async (req, res) => {
     const { secret_key, nomor_rumah, nominal, bulan } = req.body;
 
     if (secret_key !== API_SECRET_KEY) {
-      return res.status(401).json({ status: "UNAUTHORIZED" });
+      return res.status(401).json({
+        status: "UNAUTHORIZED",
+        message: "Secret key tidak valid.",
+      });
+    }
+
+    const nomorRumahStr = String(nomor_rumah || "").trim();
+    if (!nomorRumahStr || !bulan) {
+      return res.status(400).json({
+        status: "ERROR",
+        message: "Nomor rumah dan bulan wajib diisi.",
+      });
     }
 
     const nominalPerDay = 500;
@@ -666,14 +677,14 @@ app.post("/api/rapel", async (req, res) => {
 
     // 1. Ambil daftar tanggal jimpitan yang kosong di bulan ini
     const tanggalJimpitanKosong = await ambilTanggalJimpitanKosong(
-      nomor_rumah,
+      nomorRumahStr,
       bulanTerpilih,
     );
     console.log("tanggal jimpitan kosong:", tanggalJimpitanKosong);
 
     // 2. Ambil daftar tanggal yang sudah dirapel di bulan ini
     const tanggalRapelTerisi = await ambilTanggalRapelTerisi(
-      nomor_rumah,
+      nomorRumahStr,
       bulanTerpilih,
     );
     console.log("tanggal rapel terisi:", tanggalRapelTerisi);
@@ -699,19 +710,19 @@ app.post("/api/rapel", async (req, res) => {
     if (tanggalYangDisimpan.length === 0) {
       return res.status(404).json({
         status: "NOT_FOUND",
-        message: `Tidak ada hari jimpitan kosong untuk rumah No. ${nomor_rumah} di bulan ini.`,
+        message: `Tidak ada hari jimpitan kosong untuk rumah No. ${nomorRumahStr} di bulan ini.`,
       });
     }
 
     // 5. Simpan setiap tanggal ke database
     const promises = tanggalYangDisimpan.map((tanggal) =>
-      simpanRapelHarian(nomor_rumah, tanggal),
+      simpanRapelHarian(nomorRumahStr, tanggal),
     );
     await Promise.all(promises);
 
     res.json({
       status: "OK",
-      message: `Berhasil mencatat rapel ${tanggalYangDisimpan.length} hari untuk rumah ${nomor_rumah}.`,
+      message: `Berhasil mencatat rapel ${tanggalYangDisimpan.length} hari untuk rumah ${nomorRumahStr}.`,
       hariYangDisimpan: tanggalYangDisimpan,
     });
   } catch (err) {
