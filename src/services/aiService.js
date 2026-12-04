@@ -25,9 +25,9 @@ function extractTextFromParts(parts) {
 
 require('dotenv').config();
 const { getHitungKekuranganTahun } = require('../features/laporan/model');
-const { getSaldoTerkini } = require('../features/rekap/model');
+const { getSaldoTerkini, getRekapByPeriode } = require('../features/rekap/model');
 const { upsertHitungUlangHarian } = require('../features/hitung_ulang_jimpitan_harian/model');
-const { ambilLaporanHarian, ambilRefWarga, simpanPengeluaran } = require('../../db');
+const { ambilLaporanHarian, ambilRefWarga, simpanPengeluaran, ambilPengeluaran } = require('../../db');
 const {
   insertBatchTransaksi: insertBatchKeuanganRumah,
   getRekap: getRekapKeuanganRumah,
@@ -232,6 +232,96 @@ function formatRp(val) {
   }).format(num).replace(/\u00A0/g, " ");
 }
 
+const NAMA_BULAN_ID = [
+  "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+  "Juli", "Agustus", "September", "Oktober", "November", "Desember"
+];
+
+function resolveBulanTahun(bulanInput, tahunInput) {
+  const now = new Date();
+  const wibDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jakarta" }).format(now);
+  const [curYear, curMonth] = wibDate.split("-").map(Number);
+
+  let bulanNum = Number(bulanInput);
+  if ((!bulanNum || Number.isNaN(bulanNum)) && typeof bulanInput === "string") {
+    const idx = NAMA_BULAN_ID.findIndex((b) => bulanInput.toLowerCase().includes(b.toLowerCase()));
+    if (idx !== -1) bulanNum = idx + 1;
+  }
+  if (!bulanNum || bulanNum < 1 || bulanNum > 12) {
+    bulanNum = curMonth;
+  }
+
+  let tahunNum = Number(tahunInput);
+  if (!tahunNum || Number.isNaN(tahunNum)) {
+    tahunNum = bulanNum > curMonth ? curYear - 1 : curYear;
+  }
+
+  const bulanStr = String(bulanNum).padStart(2, "0");
+  return {
+    bulanNum,
+    tahunNum,
+    bulanStr,
+    periode: `${tahunNum}-${bulanStr}`,
+    namaBulan: `${NAMA_BULAN_ID[bulanNum - 1]} ${tahunNum}`,
+  };
+}
+
+// Helper laporan kas bulanan (saldo awal, pemasukan, pengeluaran, dan sisa saldo per bulan tertentu)
+async function getLaporanBulananKas(bulanInput, tahunInput) {
+  const { bulanStr, tahunNum, periode, namaBulan } = resolveBulanTahun(bulanInput, tahunInput);
+  const [saldoData, savedRekap, pengeluaranList] = await Promise.all([
+    getSaldoTerkini(periode),
+    getRekapByPeriode(bulanStr, String(tahunNum)),
+    ambilPengeluaran(periode),
+  ]);
+
+  const isLocked = savedRekap && Number(savedRekap.is_kunci_sinkron) === 1;
+  const hasSavedHistoricalOnly =
+    savedRekap &&
+    saldoData.pemasukan_bulan_ini === 0 &&
+    saldoData.pengeluaran_bulan_ini === 0 &&
+    (Number(savedRekap.pemasukan) > 0 || Number(savedRekap.sisa_saldo) > 0);
+
+  const useSaved = Boolean(isLocked || hasSavedHistoricalOnly);
+  const saldoAwal = useSaved ? Number(savedRekap.saldo_sebelumnya) || 0 : saldoData.saldo_sebelumnya;
+  const pemasukan = useSaved ? Number(savedRekap.pemasukan) || 0 : saldoData.pemasukan_bulan_ini;
+  const pengeluaran = useSaved ? Number(savedRekap.pengeluaran) || 0 : saldoData.pengeluaran_bulan_ini;
+  const sisaSaldo = useSaved ? Number(savedRekap.sisa_saldo) || 0 : saldoData.sisa_saldo;
+  const selisihBulan = pemasukan - pengeluaran;
+
+  const result = {
+    periode: namaBulan,
+    kode_periode: periode,
+    saldo_awal_bulan: formatRp(saldoAwal),
+    pemasukan: formatRp(pemasukan),
+    rincian_pemasukan: {
+      jimpitan_harian: formatRp(saldoData.total_jimpitan),
+      rapel: formatRp(saldoData.total_rapel),
+    },
+    pengeluaran: formatRp(pengeluaran),
+    selisih_bulan_ini: `${selisihBulan >= 0 ? "+" : "-"}${formatRp(Math.abs(selisihBulan))}`,
+    sisa_saldo: formatRp(sisaSaldo),
+    jumlah_transaksi_pengeluaran: Array.isArray(pengeluaranList) ? pengeluaranList.length : 0,
+    rincian_pengeluaran: (Array.isArray(pengeluaranList) ? pengeluaranList : []).map((p) => ({
+      tanggal: String(p.tanggal || "").slice(0, 10),
+      keterangan: (p.keterangan || "-").trim(),
+      nominal: formatRp(p.nominal),
+      penanggung_jawab: p.penanggung_jawab || "-",
+    })),
+  };
+
+  if (
+    !useSaved &&
+    savedRekap &&
+    Number(savedRekap.sisa_saldo) !== sisaSaldo &&
+    (Number(savedRekap.pemasukan) > 0 || Number(savedRekap.sisa_saldo) > 0)
+  ) {
+    result.catatan_rekap_tersimpan = `Catatan: Rekap tutup buku tersimpan tercatat pemasukan ${formatRp(savedRekap.pemasukan)} dan sisa saldo ${formatRp(savedRekap.sisa_saldo)} (perlu Simpan Ulang Rekap di web jika ingin menyinkronkan saldo awal bulan berikutnya).`;
+  }
+
+  return result;
+}
+
 // ==========================================
 // TOOL EXECUTOR
 // ==========================================
@@ -360,6 +450,9 @@ async function executeTool(name, args, senderInfo, rawNumber, extraContext = nul
     }
 
     if (name === "cek_saldo_kas") {
+      if (args.bulan !== undefined && args.bulan !== null && args.bulan !== "") {
+        return await getLaporanBulananKas(args.bulan, args.tahun);
+      }
       const saldoData = await getSaldoTerkini();
       return {
         sisa_saldo_kas: formatRp(saldoData.sisa_saldo),
@@ -370,6 +463,10 @@ async function executeTool(name, args, senderInfo, rawNumber, extraContext = nul
         waktu_update: saldoData.waktu_terakhir_diupdate || "-",
         periode_bulan: saldoData.bulan,
       };
+    }
+
+    if (name === "cek_laporan_bulanan") {
+      return await getLaporanBulananKas(args.bulan, args.tahun);
     }
 
     if (name === "cek_laporan_harian") {
@@ -1068,10 +1165,25 @@ const toolDeclarations = [
       },
       {
         name: "cek_saldo_kas",
-        description: "Mengecek sisa saldo uang kas jimpitan terkini, pemasukan, pengeluaran, dan tanggal terakhir diupdate.",
+        description: "Mengecek posisi sisa saldo uang kas jimpitan terkini (sampai tanggal terbaru hari ini). Jika user menyebut bulan tertentu (misal 'per November' atau 'bulan Oktober'), gunakan 'cek_laporan_bulanan' atau isi parameter bulan.",
         parameters: {
           type: "OBJECT",
-          properties: {}
+          properties: {
+            bulan: { type: "INTEGER", description: "Opsional: bulan 1 sampai 12 jika ingin laporan/saldo per akhir bulan tertentu." },
+            tahun: { type: "INTEGER", description: "Opsional: tahun Masehi." }
+          }
+        }
+      },
+      {
+        name: "cek_laporan_bulanan",
+        description: "Mengecek laporan keuangan kas jimpitan untuk SATU BULAN TERTENTU (misal: 'tampilkan laporan per November', 'laporan bulan Oktober', 'rekap pemasukan pengeluaran November', 'saldo akhir November'). Mengembalikan saldo awal bulan, total pemasukan (harian + rapel), total & rincian pengeluaran, dan sisa saldo khusus bulan tersebut tanpa mencampur bulan sesudahnya.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            bulan: { type: "INTEGER", description: "Bulan 1 sampai 12 (contoh: 11 untuk November, 10 untuk Oktober)" },
+            tahun: { type: "INTEGER", description: "Tahun Masehi (opsional, default menyesuaikan tahun berjalan/terakhir)" }
+          },
+          required: ["bulan"]
         }
       },
       {
@@ -1494,6 +1606,16 @@ Panduan Waktu & Pertanyaan Relatif:
 - Jadikan [Informasi Waktu Sistem Saat Ini] sebagai patokan jika user bertanya tanggal relatif (misal: "kemarin", "senin kemarin", "minggu lalu", dll).
 - Contoh: Jika hari ini Selasa ${tglHariIni}, maka "senin kemarin" adalah 1 hari sebelumnya.
 - Jika user bertanya "laporan harian", "pendapatan jimpitan", atau "hasil ronda" tanpa menyebut tanggal, panggil tool 'cek_laporan_harian' tanpa tanggal agar sistem mengambil laporan terakhir.
+
+Panduan Laporan Bulanan Kas Jimpitan (Pemasukan, Pengeluaran, Sisa Saldo per Bulan):
+- Jika user meminta laporan kas untuk bulan tertentu (contoh: "tampilkan laporan per November", "laporan bulan Oktober", "rekap kas November", "saldo akhir November"), WAJIB panggil tool 'cek_laporan_bulanan' dengan parameter 'bulan' yang diminta (JANGAN panggil 'cek_saldo_kas' tanpa bulan, karena itu menampilkan bulan berjalan saat ini).
+- Tampilkan data khusus bulan yang diminta saja (jangan mencampur transaksi bulan sesudahnya) dengan format rapi:
+  • Periode: [periode]
+  • Saldo Awal Bulan (Saldo Bulan Lalu): [saldo_awal_bulan]
+  • Pemasukan Bulan [periode]: [pemasukan] (Jimpitan Harian: [jimpitan_harian], Rapel: [rapel])
+  • Pengeluaran Bulan [periode]: [pengeluaran] (sertakan daftar item 'rincian_pengeluaran' jika ada)
+  • Sisa Saldo Akhir [periode]: [sisa_saldo]
+- Hanya panggil 'cek_saldo_kas' tanpa parameter bulan jika user memang menanyakan saldo terkini / saat ini ("cek saldo", "saldo sekarang berapa").
 
 [PANDUAN KLASIFIKASI: MEMILAH PENGELUARAN JIMPITAN WARGA VS KEUANGAN RUMAH TANGGA]
 Bapak Roni Adiatmoko memegang DUA peran sekaligus: (1) Bendahara Kas Jimpitan Warga, dan (2) Kepala Keluarga Keuangan Rumah Tangga.
