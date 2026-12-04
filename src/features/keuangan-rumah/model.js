@@ -1,6 +1,24 @@
 const { db } = require("../../../db");
 const { enqueueMirror } = require("../../utils/postgresMirror");
 
+async function ensureKeuanganRumahPgTable(pool) {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS "keuangan_rumah" (
+      id SERIAL PRIMARY KEY,
+      tanggal VARCHAR(50),
+      jenis VARCHAR(20) DEFAULT 'pengeluaran',
+      kategori VARCHAR(100),
+      nominal BIGINT,
+      keterangan TEXT,
+      sumber_dana VARCHAR(50) DEFAULT 'Cash',
+      dicatat_oleh VARCHAR(50),
+      created_at VARCHAR(100)
+    );
+    CREATE INDEX IF NOT EXISTS idx_keuangan_rumah_tgl ON "keuangan_rumah"(tanggal);
+    CREATE INDEX IF NOT EXISTS idx_keuangan_rumah_kategori ON "keuangan_rumah"(kategori);
+  `);
+}
+
 function dbAll(query, params = []) {
   return new Promise((resolve, reject) => {
     db.all(query, params, (err, rows) => {
@@ -53,10 +71,12 @@ async function insertTransaksi({
   );
 
   // Mirror ke Cloud PostgreSQL jika mode mirror aktif
-  enqueueMirror(`keuangan_rumah insert ${result.lastID}`, (pool) => {
+  enqueueMirror(`keuangan_rumah insert ${result.lastID}`, async (pool) => {
+    await ensureKeuanganRumahPgTable(pool);
     return pool.query(
       `INSERT INTO "keuangan_rumah" (id, tanggal, jenis, kategori, nominal, keterangan, sumber_dana, dicatat_oleh, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT (id) DO NOTHING`,
       [result.lastID, tgl, jenis, kategori, numNominal, keterangan, sumber_dana, dicatat_oleh, createdAt]
     );
   });
@@ -213,7 +233,8 @@ async function updateTransaksi(id, { tanggal, jenis, kategori, nominal, keterang
     [tanggal, jenis, kategori, numNominal, keterangan, sumber_dana, id]
   );
 
-  enqueueMirror(`keuangan_rumah update ${id}`, (pool) => {
+  enqueueMirror(`keuangan_rumah update ${id}`, async (pool) => {
+    await ensureKeuanganRumahPgTable(pool);
     return pool.query(
       `UPDATE "keuangan_rumah"
        SET tanggal = $1, jenis = $2, kategori = $3, nominal = $4, keterangan = $5, sumber_dana = $6
@@ -229,7 +250,8 @@ async function updateTransaksi(id, { tanggal, jenis, kategori, nominal, keterang
 async function deleteTransaksi(id) {
   const result = await dbRun("DELETE FROM keuangan_rumah WHERE id = ?", [id]);
 
-  enqueueMirror(`keuangan_rumah delete ${id}`, (pool) => {
+  enqueueMirror(`keuangan_rumah delete ${id}`, async (pool) => {
+    await ensureKeuanganRumahPgTable(pool);
     return pool.query(`DELETE FROM "keuangan_rumah" WHERE id = $1`, [id]);
   });
 

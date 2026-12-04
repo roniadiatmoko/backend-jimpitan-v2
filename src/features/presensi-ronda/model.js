@@ -1,6 +1,33 @@
 const { db } = require("../../../db");
 const { enqueueMirror, withTransaction } = require("../../utils/postgresMirror");
 
+async function ensurePresensiRondaPgTable(poolOrClient) {
+  await poolOrClient.query(`
+    CREATE TABLE IF NOT EXISTS "presensi_ronda" (
+      id SERIAL PRIMARY KEY,
+      tanggal VARCHAR(50),
+      nomor_rumah VARCHAR(50),
+      nama_penghuni VARCHAR(255),
+      waktu_input VARCHAR(100)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_presensi_ronda_unique ON "presensi_ronda"(tanggal, nomor_rumah);
+  `);
+}
+
+async function ensureJadwalRondaPgTable(poolOrClient) {
+  await poolOrClient.query(`
+    CREATE TABLE IF NOT EXISTS "jadwal_petugas_ronda" (
+      id SERIAL PRIMARY KEY,
+      hari VARCHAR(20) NOT NULL,
+      nomor_rumah VARCHAR(50) NOT NULL,
+      nama_penghuni VARCHAR(255),
+      created_at VARCHAR(100) DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(hari, nomor_rumah)
+    );
+    CREATE INDEX IF NOT EXISTS idx_jadwal_ronda_hari ON "jadwal_petugas_ronda"(hari);
+  `);
+}
+
 function getNamaHariIndo(tanggalStr) {
   if (!tanggalStr) return "Senin";
   try {
@@ -37,9 +64,10 @@ function savePresensiRonda(tanggal, homes = []) {
         if (delErr) console.warn("[savePresensiRonda] Warn delete:", delErr.message);
 
         if (!homes || homes.length === 0) {
-          enqueueMirror(`presensi ronda kosong ${tanggalStr}`, (pool) =>
-            pool.query("DELETE FROM presensi_ronda WHERE tanggal = $1", [tanggalStr])
-          );
+          enqueueMirror(`presensi ronda kosong ${tanggalStr}`, async (pool) => {
+            await ensurePresensiRondaPgTable(pool);
+            return pool.query("DELETE FROM presensi_ronda WHERE tanggal = $1", [tanggalStr]);
+          });
           return resolve({ tanggal: tanggalStr, homes: [] });
         }
 
@@ -60,13 +88,20 @@ function savePresensiRonda(tanggal, homes = []) {
               if (readError) return reject(readError);
               enqueueMirror(`presensi ronda ${tanggalStr}`, (pool) =>
                 withTransaction(pool, async (client) => {
+                  await ensurePresensiRondaPgTable(client);
                   await client.query(
                     "DELETE FROM presensi_ronda WHERE tanggal = $1",
                     [tanggalStr],
                   );
                   for (const row of rows) {
                     await client.query(
-                      "INSERT INTO presensi_ronda (id, tanggal, nomor_rumah, nama_penghuni, waktu_input) VALUES ($1, $2, $3, $4, $5)",
+                      `INSERT INTO presensi_ronda (id, tanggal, nomor_rumah, nama_penghuni, waktu_input)
+                       VALUES ($1, $2, $3, $4, $5)
+                       ON CONFLICT (id) DO UPDATE SET
+                         tanggal = EXCLUDED.tanggal,
+                         nomor_rumah = EXCLUDED.nomor_rumah,
+                         nama_penghuni = EXCLUDED.nama_penghuni,
+                         waktu_input = EXCLUDED.waktu_input`,
                       [
                         row.id,
                         row.tanggal,
@@ -95,9 +130,10 @@ function deletePersonilById(id) {
     db.run("DELETE FROM presensi_ronda WHERE id = ?", [id], (err) => {
       if (err) reject(err);
       else {
-        enqueueMirror(`hapus presensi ronda ${id}`, (pool) =>
-          pool.query("DELETE FROM presensi_ronda WHERE id = $1", [id]),
-        );
+        enqueueMirror(`hapus presensi ronda ${id}`, async (pool) => {
+          await ensurePresensiRondaPgTable(pool);
+          return pool.query("DELETE FROM presensi_ronda WHERE id = $1", [id]);
+        });
         resolve();
       }
     });
@@ -130,7 +166,8 @@ function savePersonilJadwal({ hari, nomor_rumah, nama_penghuni }) {
       function (err) {
         if (err) return reject(err);
         const lastID = this.lastID;
-        enqueueMirror(`jadwal ronda insert ${lastID}`, (pool) => {
+        enqueueMirror(`jadwal ronda insert ${lastID}`, async (pool) => {
+          await ensureJadwalRondaPgTable(pool);
           return pool.query(
             `INSERT INTO "jadwal_petugas_ronda" (hari, nomor_rumah, nama_penghuni)
              VALUES ($1, $2, $3)
@@ -146,12 +183,22 @@ function savePersonilJadwal({ hari, nomor_rumah, nama_penghuni }) {
 
 function deletePersonilJadwal(id) {
   return new Promise((resolve, reject) => {
-    db.run("DELETE FROM jadwal_petugas_ronda WHERE id = ?", [id], (err) => {
-      if (err) return reject(err);
-      enqueueMirror(`jadwal ronda delete ${id}`, (pool) => {
-        return pool.query(`DELETE FROM "jadwal_petugas_ronda" WHERE id = $1`, [id]);
+    db.get("SELECT hari, nomor_rumah FROM jadwal_petugas_ronda WHERE id = ?", [id], (selErr, existing) => {
+      if (selErr) return reject(selErr);
+      db.run("DELETE FROM jadwal_petugas_ronda WHERE id = ?", [id], (err) => {
+        if (err) return reject(err);
+        enqueueMirror(`jadwal ronda delete ${id}`, async (pool) => {
+          await ensureJadwalRondaPgTable(pool);
+          if (existing) {
+            return pool.query(
+              `DELETE FROM "jadwal_petugas_ronda" WHERE id = $1 OR (hari = $2 AND nomor_rumah = $3)`,
+              [id, existing.hari, existing.nomor_rumah]
+            );
+          }
+          return pool.query(`DELETE FROM "jadwal_petugas_ronda" WHERE id = $1`, [id]);
+        });
+        resolve();
       });
-      resolve();
     });
   });
 }
